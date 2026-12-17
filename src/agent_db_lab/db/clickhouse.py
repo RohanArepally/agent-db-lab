@@ -382,7 +382,6 @@ class ClickHouseAdapter:
                 query_id=query_id,
                 extra_params={
                     "default_format": "JSON",
-                    "log_queries": "1",
                 },
             )
             wall_ms = (time.perf_counter() - start) * 1000.0
@@ -485,10 +484,11 @@ class ClickHouseAdapter:
 
         cleaned_sql = sql.strip().rstrip(";")
         if re.match(r"^(SELECT|WITH)\b", cleaned_sql, re.IGNORECASE):
+            # Run EXPLAIN via admin_user so log_queries=0 is allowed (readonly=1 blocks URL settings)
             explain_resp = self._post_sql(
                 f"EXPLAIN indexes = 1 {cleaned_sql}",
-                user=self._config.agent_user,
-                password=self._config.agent_password,
+                user=self._config.admin_user,
+                password=self._config.admin_password,
                 database=self._config.database,
                 extra_params={"log_queries": "0"},
             )

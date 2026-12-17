@@ -169,3 +169,26 @@ def test_normalize_traces_handles_jaeger_hhmm_time_and_null_method_name() -> Non
     assert normalized.column("method_name").to_pylist() == ["POST /login", "GET /route"]
     assert normalized.column("duration_ms").to_pylist() == pytest.approx([207.907, 4.255])
     assert normalized.column("status_code").to_pylist() == ["0", "500"]
+
+
+def test_select_incidents_stratifies_across_suites_faults_and_services() -> None:
+    from agent_db_lab.cli import _select_incidents
+    from agent_db_lab.models import Incident
+
+    def _inc(idx: int, suite: str, svc: str, fault: str) -> Incident:
+        return Incident(
+            f"inc_{idx:03d}", suite, f"{suite}_{svc}_{fault}_1", svc, fault, "2026-01-01 00:10:00", 100, 0, 200, True
+        )
+
+    pool = [
+        _inc(1, "re2tt", "ts-auth-service", "cpu"),
+        _inc(2, "re2tt", "ts-auth-service", "cpu"),
+        _inc(3, "re2tt", "ts-order-service", "delay"),
+        _inc(4, "re3tt", "ts-route-service", "f1"),
+        _inc(5, "re3tt", "ts-travel-service", "f2"),
+        _inc(6, "re2tt", "ts-food-service", "loss"),
+    ]
+    picked = _select_incidents(pool, limit=4, only_observable=True, suites=None)
+    assert len(picked) == 4
+    assert {p.suite for p in picked} == {"re2tt", "re3tt"}
+    assert len({p.ground_truth_service for p in picked}) == 4

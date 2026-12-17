@@ -47,6 +47,21 @@ def _extract_tool_calls(response: Any) -> list[Any]:
     return [item for item in output_items if getattr(item, "type", None) == "function_call"]
 
 
+def _extract_assistant_text(response: Any) -> str:
+    """Combine visible assistant text and reasoning summary text (for reasoning models like gpt-6.2-sol)."""
+    parts: list[str] = []
+    for item in getattr(response, "output", None) or []:
+        if getattr(item, "type", None) == "reasoning":
+            summaries = [str(getattr(seg, "text", "") or "").strip() for seg in (getattr(item, "summary", None) or [])]
+            summary_text = "\n".join(s for s in summaries if s)
+            if summary_text:
+                parts.append(f"[reasoning summary]\n{summary_text}")
+    visible = str(getattr(response, "output_text", "") or "").strip()
+    if visible:
+        parts.append(visible)
+    return "\n\n".join(parts)
+
+
 def _parse_sql_argument(raw_arguments: str) -> tuple[str | None, str | None]:
     """Parse the ``query`` field from a tool call's JSON argument string."""
     try:
@@ -210,14 +225,14 @@ class OpenAIToolLoopRunner:
             if previous_response_id is not None:
                 request_kwargs["previous_response_id"] = previous_response_id
             if self.reasoning_effort and self.reasoning_effort != "none":
-                request_kwargs["reasoning"] = {"effort": self.reasoning_effort}
+                request_kwargs["reasoning"] = {"effort": self.reasoning_effort, "summary": "auto"}
 
             llm_start = time.perf_counter()
             response = client.responses.create(**request_kwargs)
             llm_wall_ms = (time.perf_counter() - llm_start) * 1000.0
 
             previous_response_id = str(getattr(response, "id", "") or "") or previous_response_id
-            assistant_text = str(getattr(response, "output_text", "") or "")
+            assistant_text = _extract_assistant_text(response)
             tool_calls = _extract_tool_calls(response)
             input_tokens, cached_tokens, output_tokens = _extract_token_usage(response)
 

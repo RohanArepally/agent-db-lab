@@ -153,3 +153,56 @@ def test_annotate_run_trace_flags_like_rescued_rescan_and_index_miss() -> None:
     assert "FULL_SCAN" in q2.flags
     assert "INDEX_MISS" in q2.flags
     assert q2.projected_50tb_cold_scan_gb == 2850.0
+
+
+def test_limit_short_circuit_is_not_flagged_as_full_scan() -> None:
+    q = QueryRecord(
+        query_id="q_short",
+        turn_idx=1,
+        call_idx_in_turn=0,
+        batch_size=1,
+        sql="SELECT * FROM logs LIMIT 50",
+        started_at_utc="2026-01-01T14:35:00Z",
+        db_wall_ms=8.0,
+        rows_returned=50,
+        rows_shown=50,
+        truncated=False,
+        result_preview="timestamp | message\n---\nrow1",
+        telemetry=QueryTelemetry(
+            query_duration_ms=7.0,
+            read_rows=8_192,
+            read_bytes=1_200_000,
+            explain=ExplainIndexSummary(
+                raw_explain="PrimaryKey\nCondition: true\nGranules: 1000/1000",
+                primary_key_used=False,
+                secondary_indexes_used=[],
+                selected_granules=1000,
+                total_granules=1000,
+            ),
+        ),
+    )
+    trace = RunTrace(
+        run_id="r_short",
+        experiment_name="exp",
+        incident_id="inc_001",
+        engine="clickhouse",
+        schema_variant="raw",
+        prompt_variant="neutral",
+        model="gpt-6.2-sol",
+        seed=0,
+        alert_time_utc="2026-01-01 14:14:00",
+        started_at_utc="2026-01-01T14:35:00Z",
+        total_wall_ms=1000.0,
+        total_llm_ms=990.0,
+        total_db_ms=8.0,
+        final_response="done",
+        ground_truth_service="ts-order-service",
+        ground_truth_fault="delay",
+        mentioned_ground_truth_service=False,
+        table_stats={
+            "logs": TableStats("bench_raw", "logs", 10_000_000, 50_000_000, 500_000_000, 1000),
+        },
+        turns=[TurnRecord(1, 990.0, 8.0, False, "", 200, 0, 50, 100, [q])],
+    )
+    annotate_run_trace(trace)
+    assert "FULL_SCAN" not in q.flags

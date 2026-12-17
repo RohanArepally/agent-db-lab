@@ -229,8 +229,19 @@ def _annotate_single_query(
         flags.append("DUPE_FLOOD")
 
     if query.query_intent != "schema_probe" and query.error is None:
-        if (query.granule_selectivity is not None and query.granule_selectivity >= 0.90) or (
-            query.scan_fraction is not None and query.scan_fraction >= 0.80
+        # Guard against LIMIT short-circuiting: EXPLAIN can report 100% planned granules
+        # on `SELECT * FROM logs LIMIT 50` even when ClickHouse stops after reading 1 granule.
+        runtime_row_fraction = (
+            query.telemetry.read_rows / stats.total_rows
+            if (stats is not None and stats.total_rows > 0 and query.telemetry.read_rows > 0)
+            else None
+        )
+        not_short_circuited = (runtime_row_fraction is None or runtime_row_fraction >= 0.20) and (
+            query.scan_fraction is None or query.scan_fraction >= 0.20
+        )
+        if not_short_circuited and (
+            (query.granule_selectivity is not None and query.granule_selectivity >= 0.90)
+            or (query.scan_fraction is not None and query.scan_fraction >= 0.80)
         ):
             flags.append("FULL_SCAN")
 

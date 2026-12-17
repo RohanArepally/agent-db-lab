@@ -89,6 +89,10 @@ class FakeOpenAIClient:
                 name="run_sql",
                 arguments=json.dumps({"query": "SELECT service_name, count() FROM traces GROUP BY 1"}),
             )
+            reasoning_item = SimpleNamespace(
+                type="reasoning",
+                summary=[SimpleNamespace(text="Plan: inspect error distribution across logs and traces.")],
+            )
             usage = SimpleNamespace(
                 input_tokens=500,
                 output_tokens=60,
@@ -96,8 +100,8 @@ class FakeOpenAIClient:
             )
             return SimpleNamespace(
                 id="resp_1",
-                output_text="Checking logs and traces in parallel.",
-                output=[tc1, tc2],
+                output_text="",
+                output=[reasoning_item, tc1, tc2],
                 usage=usage,
             )
 
@@ -147,7 +151,8 @@ def test_openai_tool_loop_handles_parallel_turn_and_zero_leakage() -> None:
     assert "ts-order-service" not in prompt_blob
     assert "hasToken" not in prompt_blob
     assert first_call["parallel_tool_calls"] is True
-    assert first_call["reasoning"] == {"effort": "medium"}
+    assert first_call["reasoning"] == {"effort": "medium", "summary": "auto"}
+    assert "Plan: inspect error distribution" in trace.turns[0].assistant_text
 
     # Confirm previous_response_id chaining and function_call_output format on Turn 2
     second_call = fake_client.calls[1]

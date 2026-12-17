@@ -34,14 +34,53 @@ def _select_incidents(
     only_observable: bool,
     suites: list[str] | None,
 ) -> list[Incident]:
-    """Filter and deterministically select incidents for an experiment run."""
+    """Select a stratified, diverse slice across ``(suite, fault_type, service)``.
+
+    Avoids the alphabetical bias where the first N incidents all belong to the
+    same suite and microservice (e.g. 5 consecutive ``ts-auth-service`` cases).
+    """
     selected = incidents
     if only_observable:
         selected = [inc for inc in selected if inc.observable_in_logs_traces]
     if suites:
         suite_set = {s.lower() for s in suites}
         selected = [inc for inc in selected if inc.suite.lower() in suite_set]
-    return selected[:limit]
+
+    if limit <= 0 or len(selected) <= limit:
+        return selected[:limit]
+
+    # Round-robin across (suite, fault) buckets, preferring unseen services first
+    # Order re3tt (code/stack-trace faults) alongside re2tt so small smoke tests cover both.
+    buckets: dict[tuple[str, str], list[Incident]] = defaultdict(list)
+    for inc in selected:
+        buckets[(inc.suite, inc.ground_truth_fault)].append(inc)
+
+    # Interleave suites (re3tt, re2tt, ...) so small limits always include both suites
+    suite_keys = sorted(buckets.keys(), key=lambda pair: (0 if pair[0].startswith("re3") else 1, pair[1], pair[0]))
+    re3_keys = [k for k in suite_keys if k[0].startswith("re3")]
+    other_keys = [k for k in suite_keys if not k[0].startswith("re3")]
+    ordered_keys: list[tuple[str, str]] = []
+    for i in range(max(len(re3_keys), len(other_keys))):
+        if i < len(re3_keys):
+            ordered_keys.append(re3_keys[i])
+        if i < len(other_keys):
+            ordered_keys.append(other_keys[i])
+
+    picked: list[Incident] = []
+    seen_services: set[str] = set()
+    while len(picked) < limit and any(buckets[k] for k in ordered_keys):
+        for key in ordered_keys:
+            if len(picked) >= limit or not buckets[key]:
+                continue
+            queue = buckets[key]
+            unseen_idx = next(
+                (idx for idx, item in enumerate(queue) if item.ground_truth_service not in seen_services),
+                0,
+            )
+            chosen = queue.pop(unseen_idx)
+            picked.append(chosen)
+            seen_services.add(chosen.ground_truth_service)
+    return picked
 
 
 def _cmd_audit(args: argparse.Namespace) -> None:

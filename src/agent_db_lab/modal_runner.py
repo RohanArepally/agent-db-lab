@@ -335,6 +335,16 @@ def _run_one_sandbox_job(
         timeout=900,
     )
     try:
+        # Restrict agent_ro visibility strictly to the active variant database before booting ClickHouse
+        active_db = f"bench_{job.schema_variant}"
+        scoped_user_xml = CLICKHOUSE_AGENT_USER_XML.replace(
+            "<quota>default</quota>",
+            f"<quota>default</quota>\n            <allow_databases><database>{active_db}</database></allow_databases>",
+        )
+        _exec_checked(
+            sb,
+            f"cat <<'EOF' > /etc/clickhouse-server/users.d/agent_ro.xml\n{scoped_user_xml}EOF\n",
+        )
         _start_clickhouse_in_sandbox(sb)
 
         # Pass ONLY the minimal non-leaking incident fields needed to run and score post-hoc
