@@ -100,6 +100,7 @@ def _cmd_build_snapshot(args: argparse.Namespace) -> None:
     meta = build_clickhouse_snapshot(
         stitched_dir=Path(args.stitched_dir),
         snapshot_meta_path=Path(args.snapshot_file),
+        skip_upload=args.skip_upload,
     )
     print(f"Snapshot ready: {meta['snapshot_image_id']} (ClickHouse {meta['clickhouse_version']})")
 
@@ -233,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap = sub.add_parser("build-snapshot", help="Build reusable Modal ClickHouse filesystem snapshot.")
     p_snap.add_argument("--stitched-dir", default="data/processed/stitched")
     p_snap.add_argument("--snapshot-file", default=".modal_snapshot.json")
+    p_snap.add_argument(
+        "--skip-upload",
+        action="store_true",
+        help="Reuse Parquet files already uploaded to the Modal data Volume.",
+    )
     p_snap.set_defaults(func=_cmd_build_snapshot)
 
     p_run = sub.add_parser("run-modal", help="Run parallel agent trials inside Modal Sandboxes.")

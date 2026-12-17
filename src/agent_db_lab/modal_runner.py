@@ -14,6 +14,7 @@ Workflow:
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,6 +29,16 @@ MODAL_APP_NAME = "agent-db-lab"
 DATA_VOLUME_NAME = "agent-db-lab-data"
 RESULTS_VOLUME_NAME = "agent-db-lab-results"
 DEFAULT_SNAPSHOT_TTL_SECONDS = 30 * 24 * 3600
+DEFAULT_IMAGE_BUILDER_VERSION = "2025.06"
+
+
+def _import_modal() -> Any:
+    """Import Modal after setting a client-compatible image builder version."""
+    os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", DEFAULT_IMAGE_BUILDER_VERSION)
+    import modal
+
+    return modal
+
 
 CLICKHOUSE_LAB_CONFIG_XML = """<clickhouse>
     <listen_host>127.0.0.1</listen_host>
@@ -62,7 +73,7 @@ CLICKHOUSE_AGENT_USER_XML = """<clickhouse>
 
 def _build_base_clickhouse_image() -> Any:
     """Create the base Debian + ClickHouse + Python image used by Modal Sandboxes."""
-    import modal
+    modal = _import_modal()
 
     return (
         modal.Image.debian_slim(python_version="3.12")
@@ -136,7 +147,7 @@ def _stop_clickhouse_in_sandbox(sandbox: Any) -> None:
 
 def upload_stitched_dataset(stitched_dir: Path) -> None:
     """Upload ``stitched/logs.parquet`` and ``stitched/traces.parquet`` to the Modal Data Volume."""
-    import modal
+    modal = _import_modal()
 
     logs_path = stitched_dir / "logs.parquet"
     traces_path = stitched_dir / "traces.parquet"
@@ -154,6 +165,7 @@ def build_clickhouse_snapshot(
     stitched_dir: Path,
     snapshot_meta_path: Path,
     ttl_seconds: int = DEFAULT_SNAPSHOT_TTL_SECONDS,
+    skip_upload: bool = False,
 ) -> dict[str, Any]:
     """Build a reusable Modal filesystem snapshot with preloaded ``bench_raw`` and ``bench_indexed`` DBs.
 
@@ -161,26 +173,30 @@ def build_clickhouse_snapshot(
         stitched_dir: Local directory containing ``logs.parquet`` and ``traces.parquet``.
         snapshot_meta_path: Local JSON file where ``snapshot_image_id`` and table stats are saved.
         ttl_seconds: Modal snapshot retention TTL (default 30 days).
+        skip_upload: Skip uploading Parquet files when ``agent-db-lab-data`` is already populated.
 
     Returns:
         Snapshot metadata dictionary written to ``snapshot_meta_path``.
     """
-    import modal
+    modal = _import_modal()
 
-    print("[snapshot] Uploading stitched Parquet files to Modal Volume...", file=sys.stderr)
-    upload_stitched_dataset(stitched_dir)
+    if skip_upload:
+        print("[snapshot] Skipping upload (reusing Parquet files already in Modal Volume)...", file=sys.stderr)
+    else:
+        print("[snapshot] Uploading stitched Parquet files to Modal Volume...", file=sys.stderr)
+        upload_stitched_dataset(stitched_dir)
 
     app = modal.App.lookup(MODAL_APP_NAME, create_if_missing=True)
     data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True)
     base_image = _build_base_clickhouse_image()
 
-    print("[snapshot] Starting ClickHouse builder sandbox (4 vCPU, 8 GB RAM)...", file=sys.stderr)
+    print("[snapshot] Starting ClickHouse builder sandbox (4 vCPU, 16 GB RAM)...", file=sys.stderr)
     sb = modal.Sandbox.create(
         app=app,
         image=base_image,
         volumes={"/data": data_vol},
         cpu=4.0,
-        memory=8192,
+        memory=16384,
         timeout=3600,
     )
     try:
@@ -197,6 +213,7 @@ def build_clickhouse_snapshot(
         print(f"[snapshot] ClickHouse {ch_version} is up; creating schemas & loading data...", file=sys.stderr)
 
         for variant in ("raw", "indexed"):
+            db_name = f"bench_{variant}"
             for ddl in build_schema_ddls(variant):
                 escaped = ddl.replace("'", "'\"'\"'")
                 # Allow full-text index flag harmlessly across ClickHouse versions (no-op once GA)
@@ -205,7 +222,8 @@ def build_clickhouse_snapshot(
                     f"clickhouse-client --enable_full_text_index=1 -q '{escaped}' || clickhouse-client -q '{escaped}'",
                 )
 
-            db_name = f"bench_{variant}"
+            t0 = time.perf_counter()
+            print(f"[snapshot] Loading {db_name}.logs...", file=sys.stderr)
             _exec_checked(
                 sb,
                 f"""
@@ -214,15 +232,34 @@ def build_clickhouse_snapshot(
                     SELECT timestamp, container_name, message
                     FROM file('/data/stitched/logs.parquet', 'Parquet')
                 "
+                """,
+            )
+            print(f"[snapshot] Loaded {db_name}.logs in {time.perf_counter() - t0:.1f}s", file=sys.stderr)
+
+            t1 = time.perf_counter()
+            print(f"[snapshot] Loading {db_name}.traces...", file=sys.stderr)
+            _exec_checked(
+                sb,
+                f"""
                 clickhouse-client -q "
                     INSERT INTO {db_name}.traces
                     SELECT timestamp, trace_id, span_id, parent_span_id, service_name, duration_ms, status_code, method_name
                     FROM file('/data/stitched/traces.parquet', 'Parquet')
                 "
+                """,
+            )
+            print(f"[snapshot] Loaded {db_name}.traces in {time.perf_counter() - t1:.1f}s", file=sys.stderr)
+
+            t2 = time.perf_counter()
+            print(f"[snapshot] Running OPTIMIZE FINAL on {db_name}...", file=sys.stderr)
+            _exec_checked(
+                sb,
+                f"""
                 clickhouse-client -q "OPTIMIZE TABLE {db_name}.logs FINAL"
                 clickhouse-client -q "OPTIMIZE TABLE {db_name}.traces FINAL"
                 """,
             )
+            print(f"[snapshot] Optimized {db_name} in {time.perf_counter() - t2:.1f}s", file=sys.stderr)
 
         # Verify GA text index & bloom filter actually show up in EXPLAIN indexes = 1
         explain_text = _exec_checked(
@@ -250,8 +287,8 @@ def build_clickhouse_snapshot(
         # Ensure zero temporary files or stray query logs remain before snapshotting
         _exec_checked(sb, "rm -rf /tmp/*")
 
-        print("[snapshot] Capturing Modal filesystem snapshot...", file=sys.stderr)
-        snapshot_img = sb.snapshot_filesystem(ttl=ttl_seconds)
+        print("[snapshot] Capturing Modal filesystem snapshot (timeout=300s)...", file=sys.stderr)
+        snapshot_img = sb.snapshot_filesystem(timeout=300, ttl=ttl_seconds)
     finally:
         sb.terminate()
 
@@ -289,7 +326,7 @@ def _run_one_sandbox_job(
     openai_secret_name: str,
 ) -> str:
     """Fork one Modal Sandbox from ``snapshot_image_id``, run one agent trial, and save JSON to Volume."""
-    import modal
+    modal = _import_modal()
 
     app = modal.App.lookup(MODAL_APP_NAME, create_if_missing=True)
     results_vol = modal.Volume.from_name(RESULTS_VOLUME_NAME, create_if_missing=True)
@@ -403,7 +440,7 @@ def run_modal_experiment(
 
 def download_modal_results(experiment_name: str, local_dir: Path) -> Path:
     """Download all ``run_*.json`` files for ``experiment_name`` from the Modal Results Volume."""
-    import modal
+    modal = _import_modal()
 
     vol = modal.Volume.from_name(RESULTS_VOLUME_NAME, create_if_missing=False)
     target_dir = local_dir / experiment_name
