@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/
+results/
+.modal_snapshot.json
+*.html
+*.parquet
+.DS_Store
+.env

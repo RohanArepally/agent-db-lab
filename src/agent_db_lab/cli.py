@@ -1,0 +1,285 @@
+"""Command-line entrypoints for auditing, dataset building, Modal runs, and trace viewing."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+from agent_db_lab.agent.openai_loop import OpenAIToolLoopRunner
+from agent_db_lab.dataset import audit_case, discover_case_dirs, download_rcaeval, stitch_dataset
+from agent_db_lab.db.clickhouse import ClickHouseAdapter, ClickHouseConfig
+from agent_db_lab.modal_runner import (
+    RunJob,
+    build_clickhouse_snapshot,
+    download_modal_results,
+    run_modal_experiment,
+)
+from agent_db_lab.models import Incident
+from agent_db_lab.viewer import build_html_report, export_traces_parquet, load_run_traces
+
+
+def _load_incidents(manifest_path: Path) -> list[Incident]:
+    """Read ``incidents.json`` created by ``build-dataset``."""
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return [Incident.from_dict(item) for item in raw]
+
+
+def _select_incidents(
+    incidents: list[Incident],
+    *,
+    limit: int,
+    only_observable: bool,
+    suites: list[str] | None,
+) -> list[Incident]:
+    """Filter and deterministically select incidents for an experiment run."""
+    selected = incidents
+    if only_observable:
+        selected = [inc for inc in selected if inc.observable_in_logs_traces]
+    if suites:
+        suite_set = {s.lower() for s in suites}
+        selected = [inc for inc in selected if inc.suite.lower() in suite_set]
+    return selected[:limit]
+
+
+def _cmd_audit(args: argparse.Namespace) -> None:
+    """Phase 0 solvability audit across downloaded RCAEval Train Ticket cases."""
+    raw_dir = Path(args.raw_dir)
+    suites = tuple(args.suites)
+    if args.download:
+        print(f"Downloading RCAEval suites {suites} into {raw_dir}...", file=sys.stderr)
+        download_rcaeval(raw_dir, suites=suites)
+
+    cases = discover_case_dirs(raw_dir, suites=suites)
+    if not cases:
+        raise SystemExit(f"No cases found under {raw_dir}. Re-run with --download.")
+    if args.max_cases:
+        cases = cases[: args.max_cases]
+
+    grouped: dict[tuple[str, str], list[bool]] = defaultdict(list)
+    print(f"Auditing {len(cases)} cases for log/trace signal...\n")
+    for case_dir in cases:
+        res = audit_case(case_dir)
+        grouped[(res.suite, res.fault)].append(res.observable_in_logs_traces)
+        marker = "OK  " if res.observable_in_logs_traces else "WEAK"
+        print(f"[{marker}] {res.source_case:<42} logs={res.log_rows:>7} traces={res.trace_rows:>7}  {res.notes}")
+
+    print("\nSummary by (suite, fault):")
+    for (suite, fault), flags in sorted(grouped.items()):
+        ok = sum(flags)
+        print(f"  {suite:<8} {fault:<10} observable={ok}/{len(flags)}")
+
+
+def _cmd_build_dataset(args: argparse.Namespace) -> None:
+    """Download (if requested) and stitch a zero-leakage continuous Parquet corpus."""
+    raw_dir = Path(args.raw_dir)
+    output_dir = Path(args.output_dir)
+    suites = tuple(args.suites)
+    if args.download:
+        download_rcaeval(raw_dir, suites=suites)
+
+    incidents = stitch_dataset(
+        raw_dir=raw_dir,
+        output_dir=output_dir,
+        suites=suites,
+        gap_seconds=args.gap_seconds,
+        max_cases=args.max_cases,
+    )
+    observable = sum(1 for inc in incidents if inc.observable_in_logs_traces)
+    print(
+        f"Stitched {len(incidents)} incidents ({observable} observable in logs/traces) -> {output_dir}\n"
+        f"  Data for ClickHouse: {output_dir / 'stitched'}\n"
+        f"  Private manifest:    {output_dir / 'incidents.json'} (keep outside sandboxes)"
+    )
+
+
+def _cmd_build_snapshot(args: argparse.Namespace) -> None:
+    """Upload stitched Parquet and build the reusable Modal ClickHouse snapshot."""
+    meta = build_clickhouse_snapshot(
+        stitched_dir=Path(args.stitched_dir),
+        snapshot_meta_path=Path(args.snapshot_file),
+    )
+    print(f"Snapshot ready: {meta['snapshot_image_id']} (ClickHouse {meta['clickhouse_version']})")
+
+
+def _cmd_run_modal(args: argparse.Namespace) -> None:
+    """Fan out parallel ClickHouse + OpenAI agent trials across Modal Sandboxes."""
+    snapshot_meta = json.loads(Path(args.snapshot_file).read_text(encoding="utf-8"))
+    snapshot_image_id = str(snapshot_meta["snapshot_image_id"])
+
+    incidents = _load_incidents(Path(args.manifest))
+    chosen = _select_incidents(
+        incidents,
+        limit=args.limit,
+        only_observable=not args.include_unobservable,
+        suites=args.suites,
+    )
+    if not chosen:
+        raise SystemExit("No incidents matched the selection filters.")
+
+    jobs = [
+        RunJob(
+            incident=inc,
+            experiment_name=args.experiment,
+            schema_variant=schema_variant,
+            prompt_variant=prompt_variant,
+            model=args.model,
+            seed=seed,
+            max_turns=args.max_turns,
+        )
+        for inc in chosen
+        for schema_variant in args.schema_variants
+        for prompt_variant in args.prompt_variants
+        for seed in range(args.seeds)
+    ]
+
+    src_root = Path(__file__).resolve().parent.parent
+    print(
+        f"Launching {len(jobs)} isolated Modal sandboxes (max_concurrency={args.max_concurrency}, "
+        f"model={args.model}, experiment={args.experiment})...",
+        file=sys.stderr,
+    )
+    completed = run_modal_experiment(
+        jobs=jobs,
+        snapshot_image_id=snapshot_image_id,
+        src_root=src_root,
+        openai_secret_name=args.openai_secret,
+        max_concurrency=args.max_concurrency,
+    )
+    print(f"Finished {len(completed)} runs. Run `agent-db-lab view --experiment {args.experiment} --pull-modal` next.")
+
+
+def _cmd_run_local(args: argparse.Namespace) -> None:
+    """Run one or more agent trials directly against a local ClickHouse HTTP endpoint."""
+    incidents = _load_incidents(Path(args.manifest))
+    chosen = _select_incidents(
+        incidents,
+        limit=args.limit,
+        only_observable=not args.include_unobservable,
+        suites=args.suites,
+    )
+    if not chosen:
+        raise SystemExit("No incidents matched the selection filters.")
+
+    out_dir = Path(args.results_dir) / args.experiment
+    out_dir.mkdir(parents=True, exist_ok=True)
+    runner = OpenAIToolLoopRunner(model=args.model, max_turns=args.max_turns)
+
+    for inc in chosen:
+        for schema_variant in args.schema_variants:
+            for prompt_variant in args.prompt_variants:
+                adapter = ClickHouseAdapter(ClickHouseConfig(url=args.clickhouse_url, schema_variant=schema_variant))
+                try:
+                    trace = runner.run(
+                        incident=inc,
+                        db=adapter,
+                        experiment_name=args.experiment,
+                        schema_variant=schema_variant,
+                        prompt_variant=prompt_variant,
+                        seed=0,
+                    )
+                finally:
+                    adapter.close()
+                out_file = out_dir / f"run_{trace.run_id}.json"
+                out_file.write_text(json.dumps(trace.to_dict(), indent=2), encoding="utf-8")
+                print(f"Saved {out_file} ({len(trace.all_queries())} queries, {trace.total_wall_ms / 1000:.1f}s)")
+
+
+def _cmd_view(args: argparse.Namespace) -> None:
+    """Pull results (optional), export ``traces.parquet``, and generate ``report.html``."""
+    results_root = Path(args.results_dir)
+    if args.pull_modal:
+        exp_dir = download_modal_results(args.experiment, results_root)
+    else:
+        exp_dir = results_root / args.experiment
+
+    traces = load_run_traces(exp_dir)
+    if not traces:
+        raise SystemExit(f"No run_*.json traces found in {exp_dir}")
+
+    parquet_path = exp_dir / "traces.parquet"
+    html_path = exp_dir / "report.html"
+    export_traces_parquet(traces, parquet_path)
+    build_html_report(traces, html_path)
+    print(f"Loaded {len(traces)} runs.\n  Parquet: {parquet_path}\n  Viewer:  {html_path}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="agent-db-lab",
+        description="Observe how LLM agents query ClickHouse on real SRE log and trace incidents.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_audit = sub.add_parser("audit", help="Phase 0: inspect RCAEval cases for log/trace solvability.")
+    p_audit.add_argument("--raw-dir", default="data/raw")
+    p_audit.add_argument("--suites", nargs="+", default=["re2tt", "re3tt"])
+    p_audit.add_argument("--download", action="store_true")
+    p_audit.add_argument("--max-cases", type=int, default=None)
+    p_audit.set_defaults(func=_cmd_audit)
+
+    p_build = sub.add_parser("build-dataset", help="Stitch zero-leakage logs/traces Parquet + incidents.json.")
+    p_build.add_argument("--raw-dir", default="data/raw")
+    p_build.add_argument("--output-dir", default="data/processed")
+    p_build.add_argument("--suites", nargs="+", default=["re2tt", "re3tt"])
+    p_build.add_argument("--gap-seconds", type=int, default=7200)
+    p_build.add_argument("--max-cases", type=int, default=None)
+    p_build.add_argument("--download", action="store_true")
+    p_build.set_defaults(func=_cmd_build_dataset)
+
+    p_snap = sub.add_parser("build-snapshot", help="Build reusable Modal ClickHouse filesystem snapshot.")
+    p_snap.add_argument("--stitched-dir", default="data/processed/stitched")
+    p_snap.add_argument("--snapshot-file", default=".modal_snapshot.json")
+    p_snap.set_defaults(func=_cmd_build_snapshot)
+
+    p_run = sub.add_parser("run-modal", help="Run parallel agent trials inside Modal Sandboxes.")
+    p_run.add_argument("--experiment", default="smoke_v1")
+    p_run.add_argument("--manifest", default="data/processed/incidents.json")
+    p_run.add_argument("--snapshot-file", default=".modal_snapshot.json")
+    p_run.add_argument("--model", default="gpt-4.1")
+    p_run.add_argument("--schema-variants", nargs="+", default=["raw"], choices=["raw", "indexed"])
+    p_run.add_argument("--prompt-variants", nargs="+", default=["neutral"], choices=["neutral", "hinted"])
+    p_run.add_argument("--suites", nargs="+", default=None)
+    p_run.add_argument("--limit", type=int, default=5)
+    p_run.add_argument("--seeds", type=int, default=1)
+    p_run.add_argument("--max-turns", type=int, default=20)
+    p_run.add_argument("--max-concurrency", type=int, default=5)
+    p_run.add_argument("--openai-secret", default="openai-secret")
+    p_run.add_argument("--include-unobservable", action="store_true")
+    p_run.set_defaults(func=_cmd_run_modal)
+
+    p_local = sub.add_parser("run-local", help="Run trials against a local ClickHouse HTTP endpoint.")
+    p_local.add_argument("--experiment", default="local_smoke")
+    p_local.add_argument("--manifest", default="data/processed/incidents.json")
+    p_local.add_argument("--results-dir", default="results")
+    p_local.add_argument("--clickhouse-url", default="http://127.0.0.1:8123")
+    p_local.add_argument("--model", default="gpt-4.1")
+    p_local.add_argument("--schema-variants", nargs="+", default=["raw"], choices=["raw", "indexed"])
+    p_local.add_argument("--prompt-variants", nargs="+", default=["neutral"], choices=["neutral", "hinted"])
+    p_local.add_argument("--suites", nargs="+", default=None)
+    p_local.add_argument("--limit", type=int, default=3)
+    p_local.add_argument("--max-turns", type=int, default=20)
+    p_local.add_argument("--include-unobservable", action="store_true")
+    p_local.set_defaults(func=_cmd_run_local)
+
+    p_view = sub.add_parser("view", help="Export traces.parquet and generate single-file report.html.")
+    p_view.add_argument("--experiment", default="smoke_v1")
+    p_view.add_argument("--results-dir", default="results")
+    p_view.add_argument("--pull-modal", action="store_true")
+    p_view.set_defaults(func=_cmd_view)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
