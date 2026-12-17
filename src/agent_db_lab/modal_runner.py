@@ -302,6 +302,7 @@ class RunJob:
     schema_variant: str
     prompt_variant: str
     model: str
+    reasoning_effort: str
     seed: int
     max_turns: int
 
@@ -344,6 +345,7 @@ def _run_one_sandbox_job(
             "schema_variant": job.schema_variant,
             "prompt_variant": job.prompt_variant,
             "model": job.model,
+            "reasoning_effort": job.reasoning_effort,
             "seed": job.seed,
             "max_turns": job.max_turns,
         }
@@ -358,7 +360,11 @@ cfg = json.loads({json.dumps(json.dumps(worker_payload))})
 incident = Incident.from_dict(cfg["incident"])
 adapter = ClickHouseAdapter(ClickHouseConfig(schema_variant=cfg["schema_variant"]))
 try:
-    runner = OpenAIToolLoopRunner(model=cfg["model"], max_turns=cfg["max_turns"])
+    runner = OpenAIToolLoopRunner(
+        model=cfg["model"],
+        reasoning_effort=cfg["reasoning_effort"],
+        max_turns=cfg["max_turns"],
+    )
     trace = runner.run(
         incident=incident,
         db=adapter,

@@ -49,7 +49,8 @@ This loads `bench_raw` and `bench_indexed` into `clickhouse-server`, materialize
 ```bash
 uv run agent-db-lab run-modal \
   --experiment smoke_v1 \
-  --model gpt-4.1 \
+  --model gpt-6.2-sol \
+  --reasoning-effort medium \
   --schema-variants raw indexed \
   --prompt-variants neutral \
   --limit 5 \

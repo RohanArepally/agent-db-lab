@@ -1,7 +1,9 @@
-"""Minimal pure-Python OpenAI tool-use loop for observing database query patterns.
+"""Minimal pure-Python OpenAI Responses API tool loop for observing database query patterns.
 
-Intentionally ~150 lines with zero agent frameworks so every message, tool call,
-parallel batch, token count, and timing boundary can be read and audited by hand.
+Uses ``/v1/responses`` (required for native tool calling on reasoning models such
+as ``gpt-6.2-sol``, and supported across modern OpenAI models) with
+``previous_response_id`` chaining so reasoning context and prompt caches stay
+intact across turns.
 """
 
 from __future__ import annotations
@@ -18,6 +20,9 @@ from agent_db_lab.analysis import annotate_run_trace
 from agent_db_lab.db.base import DatabaseAdapter, QueryExecutionResult
 from agent_db_lab.models import Incident, QueryRecord, RunTrace, TurnRecord
 
+DEFAULT_MODEL = "gpt-6.2-sol"
+DEFAULT_REASONING_EFFORT = "medium"
+
 
 def _utc_now_iso() -> str:
     """Return current UTC timestamp as compact ISO-8601 string."""
@@ -25,15 +30,21 @@ def _utc_now_iso() -> str:
 
 
 def _extract_token_usage(response: Any) -> tuple[int, int, int]:
-    """Extract ``(input_tokens, cached_input_tokens, output_tokens)`` from an OpenAI response."""
+    """Extract ``(input_tokens, cached_input_tokens, output_tokens)`` from a Responses API payload."""
     usage = getattr(response, "usage", None)
     if usage is None:
         return 0, 0, 0
-    input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-    output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-    details = getattr(usage, "prompt_tokens_details", None)
+    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    details = getattr(usage, "input_tokens_details", None)
     cached_tokens = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
     return input_tokens, cached_tokens, output_tokens
+
+
+def _extract_tool_calls(response: Any) -> list[Any]:
+    """Return all ``function_call`` output items emitted by one Responses API turn."""
+    output_items = list(getattr(response, "output", None) or [])
+    return [item for item in output_items if getattr(item, "type", None) == "function_call"]
 
 
 def _parse_sql_argument(raw_arguments: str) -> tuple[str | None, str | None]:
@@ -48,10 +59,12 @@ def _parse_sql_argument(raw_arguments: str) -> tuple[str | None, str | None]:
 
 
 class OpenAIToolLoopRunner:
-    """Minimal OpenAI Chat Completions tool loop with parallel tool-call support.
+    """Minimal OpenAI Responses API tool loop with parallel tool-call support.
 
     Attributes:
-        model: OpenAI model identifier (e.g. ``'gpt-4.1'`` or ``'gpt-5'``).
+        model: OpenAI model identifier (default ``'gpt-6.2-sol'``).
+        reasoning_effort: Reasoning effort passed to ``reasoning={"effort": ...}``
+            (or ``'none'`` to omit the ``reasoning`` field).
         max_turns: Hard cap on assistant turns per investigation.
         max_rows_per_query: Maximum rows formatted back into context per SQL call.
         max_chars_per_query: Maximum characters formatted back into context per SQL call.
@@ -60,13 +73,15 @@ class OpenAIToolLoopRunner:
     def __init__(
         self,
         *,
-        model: str = "gpt-4.1",
+        model: str = DEFAULT_MODEL,
+        reasoning_effort: str = DEFAULT_REASONING_EFFORT,
         max_turns: int = 20,
         max_rows_per_query: int = 100,
         max_chars_per_query: int = 16_000,
         client: Any | None = None,
     ) -> None:
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
         self.max_rows_per_query = max_rows_per_query
         self.max_chars_per_query = max_chars_per_query
@@ -95,17 +110,19 @@ class OpenAIToolLoopRunner:
         def _run_one(call_idx: int, tool_call: Any) -> tuple[QueryRecord, dict[str, Any]]:
             query_id = f"{run_id}_t{turn_idx:02d}_c{call_idx:02d}"
             started_utc = _utc_now_iso()
-            fn = tool_call.function
-            sql, arg_error = _parse_sql_argument(fn.arguments)
+            fn_name = str(getattr(tool_call, "name", ""))
+            raw_args = str(getattr(tool_call, "arguments", ""))
+            call_id = str(getattr(tool_call, "call_id", ""))
+            sql, arg_error = _parse_sql_argument(raw_args)
 
-            if fn.name != "run_sql" or arg_error is not None or sql is None:
-                err_text = arg_error or f"Unknown tool: {fn.name}"
+            if fn_name != "run_sql" or arg_error is not None or sql is None:
+                err_text = arg_error or f"Unknown tool: {fn_name}"
                 record = QueryRecord(
                     query_id=query_id,
                     turn_idx=turn_idx,
                     call_idx_in_turn=call_idx,
                     batch_size=batch_size,
-                    sql=sql or fn.arguments,
+                    sql=sql or raw_args,
                     started_at_utc=started_utc,
                     db_wall_ms=0.0,
                     rows_returned=0,
@@ -114,7 +131,7 @@ class OpenAIToolLoopRunner:
                     error=err_text,
                     result_preview=err_text,
                 )
-                return record, {"role": "tool", "tool_call_id": tool_call.id, "content": err_text}
+                return record, {"type": "function_call_output", "call_id": call_id, "output": err_text}
 
             exec_result: QueryExecutionResult = db.execute_query(
                 sql=sql,
@@ -138,12 +155,12 @@ class OpenAIToolLoopRunner:
                 result_preview=exec_result.formatted_output[:4000],
                 telemetry=telemetry,
             )
-            tool_msg = {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": exec_result.formatted_output,
+            tool_output = {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": exec_result.formatted_output,
             }
-            return record, tool_msg
+            return record, tool_output
 
         if batch_size == 1:
             results = [_run_one(0, tool_calls[0])]
@@ -154,8 +171,8 @@ class OpenAIToolLoopRunner:
 
         batch_wall_ms = (time.perf_counter() - batch_start) * 1000.0
         records = [item[0] for item in results]
-        tool_messages = [item[1] for item in results]
-        return records, tool_messages, batch_wall_ms
+        tool_outputs = [item[1] for item in results]
+        return records, tool_outputs, batch_wall_ms
 
     def run(
         self,
@@ -175,40 +192,34 @@ class OpenAIToolLoopRunner:
 
         schema_ddl = db.schema_ddl()
         table_stats = db.table_stats()
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(db.engine_name, schema_ddl, prompt_variant)},
-            {"role": "user", "content": build_incident_prompt(incident.alert_time_utc)},
-        ]
+        system_prompt = build_system_prompt(db.engine_name, schema_ddl, prompt_variant)
 
+        next_input: str | list[dict[str, Any]] = build_incident_prompt(incident.alert_time_utc)
+        previous_response_id: str | None = None
         turns: list[TurnRecord] = []
         final_response = ""
 
         for turn_idx in range(1, self.max_turns + 1):
+            request_kwargs: dict[str, Any] = {
+                "model": self.model,
+                "instructions": system_prompt,
+                "input": next_input,
+                "tools": [RUN_SQL_TOOL_SCHEMA],
+                "parallel_tool_calls": True,
+            }
+            if previous_response_id is not None:
+                request_kwargs["previous_response_id"] = previous_response_id
+            if self.reasoning_effort and self.reasoning_effort != "none":
+                request_kwargs["reasoning"] = {"effort": self.reasoning_effort}
+
             llm_start = time.perf_counter()
-            response = client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=[RUN_SQL_TOOL_SCHEMA],
-                parallel_tool_calls=True,
-            )
+            response = client.responses.create(**request_kwargs)
             llm_wall_ms = (time.perf_counter() - llm_start) * 1000.0
 
-            message = response.choices[0].message
-            assistant_text = str(message.content or "")
-            tool_calls = list(message.tool_calls or [])
+            previous_response_id = str(getattr(response, "id", "") or "") or previous_response_id
+            assistant_text = str(getattr(response, "output_text", "") or "")
+            tool_calls = _extract_tool_calls(response)
             input_tokens, cached_tokens, output_tokens = _extract_token_usage(response)
-
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": assistant_text}
-            if tool_calls:
-                assistant_msg["tool_calls"] = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-                    }
-                    for tc in tool_calls
-                ]
-            messages.append(assistant_msg)
 
             if not tool_calls:
                 final_response = assistant_text
@@ -228,14 +239,14 @@ class OpenAIToolLoopRunner:
                 )
                 break
 
-            query_records, tool_messages, db_batch_wall_ms = self._execute_tool_batch(
+            query_records, tool_outputs, db_batch_wall_ms = self._execute_tool_batch(
                 tool_calls=tool_calls,
                 run_id=run_id,
                 turn_idx=turn_idx,
                 db=db,
             )
-            messages.extend(tool_messages)
-            tool_chars = sum(len(str(msg["content"])) for msg in tool_messages)
+            next_input = tool_outputs
+            tool_chars = sum(len(str(item["output"])) for item in tool_outputs)
 
             turns.append(
                 TurnRecord(

@@ -8,7 +8,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from agent_db_lab.agent.openai_loop import OpenAIToolLoopRunner
+from agent_db_lab.agent.openai_loop import DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, OpenAIToolLoopRunner
 from agent_db_lab.dataset import audit_case, discover_case_dirs, download_rcaeval, stitch_dataset
 from agent_db_lab.db.clickhouse import ClickHouseAdapter, ClickHouseConfig
 from agent_db_lab.modal_runner import (
@@ -127,6 +127,7 @@ def _cmd_run_modal(args: argparse.Namespace) -> None:
             schema_variant=schema_variant,
             prompt_variant=prompt_variant,
             model=args.model,
+            reasoning_effort=args.reasoning_effort,
             seed=seed,
             max_turns=args.max_turns,
         )
@@ -166,7 +167,11 @@ def _cmd_run_local(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.results_dir) / args.experiment
     out_dir.mkdir(parents=True, exist_ok=True)
-    runner = OpenAIToolLoopRunner(model=args.model, max_turns=args.max_turns)
+    runner = OpenAIToolLoopRunner(
+        model=args.model,
+        reasoning_effort=args.reasoning_effort,
+        max_turns=args.max_turns,
+    )
 
     for inc in chosen:
         for schema_variant in args.schema_variants:
@@ -245,7 +250,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--experiment", default="smoke_v1")
     p_run.add_argument("--manifest", default="data/processed/incidents.json")
     p_run.add_argument("--snapshot-file", default=".modal_snapshot.json")
-    p_run.add_argument("--model", default="gpt-4.1")
+    p_run.add_argument("--model", default=DEFAULT_MODEL)
+    p_run.add_argument(
+        "--reasoning-effort",
+        default=DEFAULT_REASONING_EFFORT,
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+    )
     p_run.add_argument("--schema-variants", nargs="+", default=["raw"], choices=["raw", "indexed"])
     p_run.add_argument("--prompt-variants", nargs="+", default=["neutral"], choices=["neutral", "hinted"])
     p_run.add_argument("--suites", nargs="+", default=None)
@@ -262,7 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_local.add_argument("--manifest", default="data/processed/incidents.json")
     p_local.add_argument("--results-dir", default="results")
     p_local.add_argument("--clickhouse-url", default="http://127.0.0.1:8123")
-    p_local.add_argument("--model", default="gpt-4.1")
+    p_local.add_argument("--model", default=DEFAULT_MODEL)
+    p_local.add_argument(
+        "--reasoning-effort",
+        default=DEFAULT_REASONING_EFFORT,
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+    )
     p_local.add_argument("--schema-variants", nargs="+", default=["raw"], choices=["raw", "indexed"])
     p_local.add_argument("--prompt-variants", nargs="+", default=["neutral"], choices=["neutral", "hinted"])
     p_local.add_argument("--suites", nargs="+", default=None)

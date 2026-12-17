@@ -67,46 +67,51 @@ class FakeDatabaseAdapter:
 
 
 class FakeOpenAIClient:
-    """Scripted OpenAI Chat Completions stub returning a parallel turn then a final diagnosis."""
+    """Scripted OpenAI Responses API stub returning a parallel turn then a final diagnosis."""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+        self.responses = SimpleNamespace(create=self._create)
 
     def _create(self, **kwargs: Any) -> Any:
         snapshot = dict(kwargs)
-        snapshot["messages"] = list(kwargs["messages"])
         self.calls.append(snapshot)
         if len(self.calls) == 1:
             tc1 = SimpleNamespace(
-                id="call_1",
-                function=SimpleNamespace(
-                    name="run_sql",
-                    arguments=json.dumps({"query": "SELECT container_name, count() FROM logs GROUP BY 1"}),
-                ),
+                type="function_call",
+                call_id="call_1",
+                name="run_sql",
+                arguments=json.dumps({"query": "SELECT container_name, count() FROM logs GROUP BY 1"}),
             )
             tc2 = SimpleNamespace(
-                id="call_2",
-                function=SimpleNamespace(
-                    name="run_sql",
-                    arguments=json.dumps({"query": "SELECT service_name, count() FROM traces GROUP BY 1"}),
-                ),
+                type="function_call",
+                call_id="call_2",
+                name="run_sql",
+                arguments=json.dumps({"query": "SELECT service_name, count() FROM traces GROUP BY 1"}),
             )
-            msg = SimpleNamespace(content="Checking logs and traces in parallel.", tool_calls=[tc1, tc2])
             usage = SimpleNamespace(
-                prompt_tokens=500,
-                completion_tokens=60,
-                prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+                input_tokens=500,
+                output_tokens=60,
+                input_tokens_details=SimpleNamespace(cached_tokens=0),
             )
-            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+            return SimpleNamespace(
+                id="resp_1",
+                output_text="Checking logs and traces in parallel.",
+                output=[tc1, tc2],
+                usage=usage,
+            )
 
-        msg = SimpleNamespace(content="Root cause is ts-order-service experiencing high error counts.", tool_calls=[])
         usage = SimpleNamespace(
-            prompt_tokens=900,
-            completion_tokens=40,
-            prompt_tokens_details=SimpleNamespace(cached_tokens=450),
+            input_tokens=900,
+            output_tokens=40,
+            input_tokens_details=SimpleNamespace(cached_tokens=450),
         )
-        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+        return SimpleNamespace(
+            id="resp_2",
+            output_text="Root cause is ts-order-service experiencing high error counts.",
+            output=[],
+            usage=usage,
+        )
 
 
 def test_openai_tool_loop_handles_parallel_turn_and_zero_leakage() -> None:
@@ -125,7 +130,7 @@ def test_openai_tool_loop_handles_parallel_turn_and_zero_leakage() -> None:
     fake_db = FakeDatabaseAdapter()
     fake_client = FakeOpenAIClient()
 
-    runner = OpenAIToolLoopRunner(model="gpt-4.1", max_turns=5, client=fake_client)
+    runner = OpenAIToolLoopRunner(model="gpt-6.2-sol", reasoning_effort="medium", max_turns=5, client=fake_client)
     trace = runner.run(
         incident=incident,
         db=fake_db,
@@ -135,13 +140,20 @@ def test_openai_tool_loop_handles_parallel_turn_and_zero_leakage() -> None:
         seed=0,
     )
 
-    # Confirm zero leakage in initial prompts sent to the LLM
-    first_messages = fake_client.calls[0]["messages"]
-    prompt_blob = json.dumps(first_messages)
+    # Confirm zero leakage in initial prompts sent to the LLM via Responses API
+    first_call = fake_client.calls[0]
+    prompt_blob = json.dumps({"instructions": first_call["instructions"], "input": first_call["input"]})
     assert "re3tt_ts-order-service_f1_1" not in prompt_blob
     assert "ts-order-service" not in prompt_blob
     assert "hasToken" not in prompt_blob
-    assert fake_client.calls[0]["parallel_tool_calls"] is True
+    assert first_call["parallel_tool_calls"] is True
+    assert first_call["reasoning"] == {"effort": "medium"}
+
+    # Confirm previous_response_id chaining and function_call_output format on Turn 2
+    second_call = fake_client.calls[1]
+    assert second_call["previous_response_id"] == "resp_1"
+    assert [item["type"] for item in second_call["input"]] == ["function_call_output", "function_call_output"]
+    assert [item["call_id"] for item in second_call["input"]] == ["call_1", "call_2"]
 
     # Confirm parallel batch and telemetry capture
     assert len(trace.turns) == 2

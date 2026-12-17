@@ -11,21 +11,20 @@ from typing import Any
 
 RUN_SQL_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
-    "function": {
-        "name": "run_sql",
-        "description": "Execute a read-only SQL query against the observability database and return the results.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The read-only SQL query to run.",
-                }
-            },
-            "required": ["query"],
-            "additionalProperties": False,
+    "name": "run_sql",
+    "description": "Execute a read-only SQL query against the observability database and return the results.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "The read-only SQL query to run.",
+            }
         },
+        "required": ["query"],
+        "additionalProperties": False,
     },
+    "strict": True,
 }
 
 
