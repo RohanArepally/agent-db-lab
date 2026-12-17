@@ -226,13 +226,7 @@ def build_clickhouse_snapshot(
             print(f"[snapshot] Loading {db_name}.logs...", file=sys.stderr)
             _exec_checked(
                 sb,
-                f"""
-                clickhouse-client -q "
-                    INSERT INTO {db_name}.logs
-                    SELECT timestamp, container_name, message
-                    FROM file('/data/stitched/logs.parquet', 'Parquet')
-                "
-                """,
+                f"clickhouse-client -q \"INSERT INTO {db_name}.logs FROM INFILE '/data/stitched/logs.parquet' FORMAT Parquet\"",
             )
             print(f"[snapshot] Loaded {db_name}.logs in {time.perf_counter() - t0:.1f}s", file=sys.stderr)
 
@@ -240,13 +234,7 @@ def build_clickhouse_snapshot(
             print(f"[snapshot] Loading {db_name}.traces...", file=sys.stderr)
             _exec_checked(
                 sb,
-                f"""
-                clickhouse-client -q "
-                    INSERT INTO {db_name}.traces
-                    SELECT timestamp, trace_id, span_id, parent_span_id, service_name, duration_ms, status_code, method_name
-                    FROM file('/data/stitched/traces.parquet', 'Parquet')
-                "
-                """,
+                f"clickhouse-client -q \"INSERT INTO {db_name}.traces FROM INFILE '/data/stitched/traces.parquet' FORMAT Parquet\"",
             )
             print(f"[snapshot] Loaded {db_name}.traces in {time.perf_counter() - t1:.1f}s", file=sys.stderr)
 
