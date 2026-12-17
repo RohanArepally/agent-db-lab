@@ -160,9 +160,18 @@ def parse_explain_indexes(raw_explain: str) -> ExplainIndexSummary:
             total_granules = granules_total if total_granules is None else max(total_granules, granules_total)
 
     granule_re = re.compile(r"Granules:\s*(\d+)\s*/\s*(\d+)")
+    text_idx_direct_re = re.compile(r"ReadFromTextIndex\w*\s*\([^)]*\(([a-zA-Z0-9_]+)\b")
     section_headers = {"PrimaryKey", "Skip", "MinMax", "Partition"}
     for raw_line in raw_explain.splitlines():
         line = raw_line.strip()
+        direct_match = text_idx_direct_re.search(line)
+        if direct_match:
+            idx_name = direct_match.group(1)
+            if idx_name not in secondary_indexes:
+                secondary_indexes.append(idx_name)
+            if selected_granules is None:
+                selected_granules = 0
+            continue
         if line in section_headers:
             current_type = line
             current_name = None

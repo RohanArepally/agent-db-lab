@@ -82,6 +82,19 @@ def test_parse_explain_indexes_detects_full_scan_vs_pruning() -> None:
     assert trace_summary.selected_granules == 3
     assert trace_summary.total_granules == 500
 
+    # ClickHouse 26.11+ direct inverted text index count optimization
+    ch26_direct_text_explain = """
+    Output: count()
+
+    Aggregating
+    │  Keys:
+    │  Aggregates: count()
+    └──ReadFromTextIndexCount (Trivial count from text index (msg_text, token = "error"))
+    """
+    direct_summary = parse_explain_indexes(ch26_direct_text_explain)
+    assert direct_summary.secondary_indexes_used == ["msg_text"]
+    assert direct_summary.selected_granules == 0
+
 
 def test_format_rows_for_agent_truncates_by_rows_and_chars() -> None:
     rows = [{"id": i, "message": f"row-{i} " + ("x" * 50)} for i in range(25)]
