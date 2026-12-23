@@ -4,7 +4,7 @@ Minimal, readable experiment harness and trace archive for studying **how LLM SR
 
 **[Browse all 240 interactive agent traces live →](https://rohanarepally.github.io/agent-db-lab/)**
 
-Companion repository for [*Notes on how agents query ClickHouse*](https://roarepally.com/blog/notes-on-how-agents-query-clickhouse).
+> AI-generated repository built for experimentation.
 
 ## Published Results (240 Runs · 20 RCAEval Incidents × 3 Seeds × 4 Setups)
 

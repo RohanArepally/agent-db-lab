@@ -719,7 +719,7 @@ VIEWER_HTML_TEMPLATE = """<!doctype html>
       <span class="brand-sub" id="brandSubtitle">ClickHouse SRE Agent Trace Viewer</span>
     </div>
     <div class="top-actions">
-      <button class="btn btn-accent" id="featuredBtn" style="display:none">Blog Appendix Trace (inc_048)</button>
+      <button class="btn btn-accent" id="featuredBtn" style="display:none">Featured Trace (inc_048)</button>
       <a class="btn btn-subtle" id="repoLink" href="https://github.com/RohanArepally/agent-db-lab" target="_blank" rel="noopener">GitHub Repo</a>
       <button class="btn btn-subtle" id="themeToggle" title="Toggle light/dark theme">Dark mode</button>
     </div>
