@@ -4,10 +4,10 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-data/
-results/
-.modal_snapshot.json
-*.html
-*.parquet
+/data/
+/results/
+.modal_snapshot*.json
+report.html
+traces.parquet
 .DS_Store
 .env
