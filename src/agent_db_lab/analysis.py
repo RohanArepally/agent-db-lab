@@ -33,15 +33,24 @@ REGEX_MATCH_RE = re.compile(r"\b(match|extract|extractAll)\s*\(|\bREGEXP\b|\bRLI
 
 def detect_target_table(sql: str) -> str | None:
     """Identify whether a SQL query targets ``logs``, ``traces``, ``both``, or ``system``."""
-    lowered = sql.lower()
+    stripped = sql.strip()
+    if stripped.upper().startswith("MCP:"):
+        return "system"
+    lowered = stripped.lower()
     if "system." in lowered:
         return "system"
+    has_logs_1m = bool(re.search(r"\b(?:from|join|describe|table)\s+(?:[a-z0-9_]+\.)?logs_1m_templates\b", lowered))
     has_logs = bool(re.search(r"\b(?:from|join|describe|table)\s+(?:[a-z0-9_]+\.)?logs\b", lowered))
+    has_traces_1m = bool(re.search(r"\b(?:from|join|describe|table)\s+(?:[a-z0-9_]+\.)?traces_1m\b", lowered))
     has_traces = bool(re.search(r"\b(?:from|join|describe|table)\s+(?:[a-z0-9_]+\.)?traces\b", lowered))
-    if has_logs and has_traces:
+    if (has_logs or has_logs_1m) and (has_traces or has_traces_1m):
         return "both"
     if has_logs:
         return "logs"
+    if has_logs_1m:
+        return "logs_1m_templates"
+    if has_traces_1m and not has_traces:
+        return "traces_1m"
     if has_traces:
         return "traces"
     return None
@@ -63,6 +72,8 @@ def classify_query_intent(sql: str) -> str:
     stripped = sql.strip()
     lowered = stripped.lower()
 
+    if lowered.startswith("mcp:"):
+        return "schema_probe"
     if re.match(r"^(show|describe|desc|explain)\b", lowered):
         return "schema_probe"
     if "system." in lowered or "information_schema" in lowered:
@@ -161,15 +172,20 @@ def _reference_table_stats(target_table: str | None, table_stats: dict[str, Tabl
 
 def annotate_run_trace(trace: RunTrace) -> RunTrace:
     """Populate derived pattern signals and diagnostic flags across every query in ``trace``."""
-    prev_table: str | None = None
-    prev_window: tuple[int | None, int | None] = (None, None)
+    # Track extracted time windows per table across earlier turns so alternating
+    # logs <-> traces queries or parallel batches still detect cross-turn re-scans.
+    prior_windows_by_table: dict[str, list[tuple[int, tuple[int, int]]]] = {}
 
     for query in trace.all_queries():
-        _annotate_single_query(query, trace.table_stats, prev_table, prev_window)
-        curr_window = extract_time_window_bounds(query.sql)
-        if query.target_table in {"logs", "traces", "both"} and query.error is None:
-            prev_table = query.target_table
-            prev_window = curr_window
+        _annotate_single_query(query, trace.table_stats, prior_windows_by_table)
+        curr_start, curr_end = extract_time_window_bounds(query.sql)
+        if (
+            query.target_table in {"logs", "logs_1m_templates", "traces", "traces_1m", "both"}
+            and query.error is None
+            and curr_start is not None
+            and curr_end is not None
+        ):
+            prior_windows_by_table.setdefault(query.target_table, []).append((query.turn_idx, (curr_start, curr_end)))
 
     return trace
 
@@ -177,8 +193,7 @@ def annotate_run_trace(trace: RunTrace) -> RunTrace:
 def _annotate_single_query(
     query: QueryRecord,
     table_stats: dict[str, TableStats],
-    prev_table: str | None,
-    prev_window: tuple[int | None, int | None],
+    prior_windows_by_table: dict[str, list[tuple[int, tuple[int, int]]]],
 ) -> None:
     """Compute derived metrics and diagnostic flags for one ``QueryRecord`` in place."""
     query.target_table = detect_target_table(query.sql)
@@ -208,13 +223,12 @@ def _annotate_single_query(
     query.unique_template_ratio = unique_ratio
 
     curr_window = extract_time_window_bounds(query.sql)
-    query.window_overlap_prev = (
-        query.target_table is not None
-        and query.target_table == prev_table
-        and windows_overlap(prev_window, curr_window)
+    prior_entries = prior_windows_by_table.get(query.target_table or "", [])
+    query.window_overlap_prev = any(
+        prev_turn < query.turn_idx and windows_overlap(prev_win, curr_window) for prev_turn, prev_win in prior_entries
     )
 
-    flags: list[str] = []
+    flags: list[str] = [f for f in query.flags if f.startswith("PRIMITIVE:")]
     if query.batch_size > 1:
         flags.append("PARALLEL")
     if query.error is not None:
@@ -225,7 +239,14 @@ def _annotate_single_query(
     if query.window_overlap_prev:
         flags.append("RE_SCAN")
 
-    if query.rows_shown >= 10 and unique_ratio is not None and unique_ratio < 0.25:
+    # Only flag duplicate log floods on raw row fetches; GROUP BY time-series tables
+    # naturally normalize every bucket row to `<TS> | <N> | <N>`.
+    if (
+        query.query_intent not in {"aggregation", "schema_probe"}
+        and query.rows_shown >= 10
+        and unique_ratio is not None
+        and unique_ratio < 0.25
+    ):
         flags.append("DUPE_FLOOD")
 
     if query.query_intent != "schema_probe" and query.error is None:
@@ -247,12 +268,10 @@ def _annotate_single_query(
 
         if explain is not None:
             sec = set(explain.secondary_indexes_used)
-            if query.text_predicate_style == "like_ilike" and "msg_text" in sec:
+            used_text_idx = "msg_text" in sec or "msg_text_lower" in sec
+            if used_text_idx and LIKE_ILIKE_RE.search(query.sql):
                 flags.append("LIKE_RESCUED")
-            if (
-                query.text_predicate_style in {"like_ilike", "regex_match", "explicit_token_fn"}
-                and "msg_text" not in sec
-            ):
+            if query.text_predicate_style in {"like_ilike", "regex_match", "explicit_token_fn"} and not used_text_idx:
                 if query.granule_selectivity is None or query.granule_selectivity >= 0.25:
                     flags.append("INDEX_MISS")
             elif query.query_intent == "trace_lookup" and "trace_id_bf" not in sec and not explain.primary_key_used:

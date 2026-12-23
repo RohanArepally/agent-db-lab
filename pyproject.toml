@@ -12,6 +12,7 @@ dependencies = [
     "duckdb>=1.2.0",
     "httpx>=0.28.0",
     "huggingface-hub>=0.29.0",
+    "mcp-clickhouse>=0.10.0",
     "modal>=0.73.0",
     "openai>=1.68.0",
     "pyarrow>=19.0.0",
@@ -54,6 +55,8 @@ disallow_incomplete_defs = true
 module = [
     "duckdb.*",
     "huggingface_hub.*",
+    "mcp.*",
+    "mcp_clickhouse.*",
     "modal.*",
     "pyarrow.*",
 ]

@@ -206,3 +206,74 @@ def test_limit_short_circuit_is_not_flagged_as_full_scan() -> None:
     )
     annotate_run_trace(trace)
     assert "FULL_SCAN" not in q.flags
+
+
+def test_dupe_flood_ignores_aggregations_and_rescan_crosses_table_alternation() -> None:
+    q_agg = QueryRecord(
+        query_id="q_agg",
+        turn_idx=1,
+        call_idx_in_turn=0,
+        batch_size=2,
+        sql="SELECT toStartOfMinute(timestamp) m, count() FROM logs WHERE timestamp BETWEEN '2026-01-01 14:00:00' AND '2026-01-01 14:20:00' GROUP BY m",
+        started_at_utc="2026-01-01T14:35:00Z",
+        db_wall_ms=12.0,
+        rows_returned=20,
+        rows_shown=20,
+        truncated=False,
+        result_preview="m | count()\n---\n" + "\n".join(f"2026-01-01 14:{i:02d}:00 | {100 + i}" for i in range(20)),
+    )
+    q_traces = QueryRecord(
+        query_id="q_tr",
+        turn_idx=1,
+        call_idx_in_turn=1,
+        batch_size=2,
+        sql="SELECT service_name, count() FROM traces WHERE timestamp BETWEEN '2026-01-01 14:00:00' AND '2026-01-01 14:20:00' GROUP BY 1",
+        started_at_utc="2026-01-01T14:35:00Z",
+        db_wall_ms=9.0,
+        rows_returned=5,
+        rows_shown=5,
+        truncated=False,
+    )
+    # Turn 2 queries logs again after Turn 1 also queried traces -> should still flag RE_SCAN!
+    q_zoom = QueryRecord(
+        query_id="q_zoom",
+        turn_idx=2,
+        call_idx_in_turn=0,
+        batch_size=1,
+        sql="SELECT timestamp, message FROM logs WHERE timestamp BETWEEN '2026-01-01 14:05:00' AND '2026-01-01 14:10:00' ORDER BY timestamp LIMIT 20",
+        started_at_utc="2026-01-01T14:35:05Z",
+        db_wall_ms=8.0,
+        rows_returned=5,
+        rows_shown=5,
+        truncated=False,
+    )
+    trace = RunTrace(
+        run_id="r_alt",
+        experiment_name="exp",
+        incident_id="inc_001",
+        engine="clickhouse_mcp",
+        schema_variant="indexed",
+        prompt_variant="neutral",
+        model="gpt-6.2-sol",
+        seed=0,
+        alert_time_utc="2026-01-01 14:14:00",
+        started_at_utc="2026-01-01T14:35:00Z",
+        total_wall_ms=1000.0,
+        total_llm_ms=900.0,
+        total_db_ms=20.0,
+        final_response="done",
+        ground_truth_service="ts-order-service",
+        ground_truth_fault="delay",
+        mentioned_ground_truth_service=False,
+        table_stats={},
+        turns=[
+            TurnRecord(1, 500.0, 12.0, True, "", 100, 0, 50, 100, [q_agg, q_traces]),
+            TurnRecord(2, 400.0, 8.0, False, "", 200, 100, 50, 100, [q_zoom]),
+        ],
+    )
+    annotate_run_trace(trace)
+    assert "DUPE_FLOOD" not in q_agg.flags
+    assert q_zoom.window_overlap_prev is True
+    assert "RE_SCAN" in q_zoom.flags
+    assert classify_query_intent("MCP: list_tables(database='observability')") == "schema_probe"
+    assert detect_target_table("MCP: list_databases()") == "system"

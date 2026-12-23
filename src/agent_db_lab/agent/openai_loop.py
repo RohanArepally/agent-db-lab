@@ -107,7 +107,7 @@ class OpenAIToolLoopRunner:
         if self._client is None:
             from openai import OpenAI
 
-            self._client = OpenAI()
+            self._client = OpenAI(max_retries=8)
         return self._client
 
     def _execute_tool_batch(
@@ -154,7 +154,6 @@ class OpenAIToolLoopRunner:
                 max_rows=self.max_rows_per_query,
                 max_chars=self.max_chars_per_query,
             )
-            telemetry = db.fetch_telemetry(query_id=query_id, sql=sql)
             record = QueryRecord(
                 query_id=query_id,
                 turn_idx=turn_idx,
@@ -168,7 +167,6 @@ class OpenAIToolLoopRunner:
                 truncated=exec_result.truncated,
                 error=exec_result.error,
                 result_preview=exec_result.formatted_output[:4000],
-                telemetry=telemetry,
             )
             tool_output = {
                 "type": "function_call_output",
@@ -284,6 +282,20 @@ class OpenAIToolLoopRunner:
         total_llm_ms = sum(t.llm_wall_ms for t in turns)
         total_db_ms = sum(t.db_batch_wall_ms for t in turns)
         mentioned = incident.ground_truth_service.lower() in final_response.lower()
+
+        # Collect engine telemetry & EXPLAIN plans *after* the agent finishes so
+        # SYSTEM FLUSH LOGS / EXPLAIN overhead never inflates db_batch_wall_ms.
+        all_records = [q for turn in turns for q in turn.queries if q.db_wall_ms > 0.0 or q.error is None]
+        if all_records:
+            batch_fn = getattr(db, "fetch_telemetry_batch", None)
+            if callable(batch_fn):
+                tel_map = batch_fn([(q.query_id, q.sql) for q in all_records])
+                for q in all_records:
+                    if q.query_id in tel_map:
+                        q.telemetry = tel_map[q.query_id]
+            else:
+                for q in all_records:
+                    q.telemetry = db.fetch_telemetry(query_id=q.query_id, sql=q.sql)
 
         trace = RunTrace(
             run_id=run_id,

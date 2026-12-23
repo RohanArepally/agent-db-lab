@@ -95,6 +95,33 @@ def test_parse_explain_indexes_detects_full_scan_vs_pruning() -> None:
     assert direct_summary.secondary_indexes_used == ["msg_text"]
     assert direct_summary.selected_granules == 0
 
+    # ClickHouse 26.11+ JoinLazyColumnsStep wraps ReadFromMergeTree with leading `│`
+    lazy_explain = """
+    JoinLazyColumnsStep
+    ├──Limit (preliminary LIMIT)
+    │  └──ReadFromMergeTree (bench_indexed.logs)
+    │        Indexes:
+    │          PrimaryKey
+    │            Condition: and((timestamp in [1767373300, +Inf)))
+    │            Parts: 1/1
+    │            Granules: 11/2875
+    │          Skip
+    │            Name: ts_minmax
+    │            Condition: and((timestamp in [1767373300, +Inf)))
+    │            Parts: 1/1
+    │            Granules: 11/11
+    │          Skip
+    │            Name: <Combined skip indexes>
+    │            Parts: 1/1
+    │            Granules: 11/11
+    └──LazilyReadFromMergeTree
+    """
+    lazy_summary = parse_explain_indexes(lazy_explain)
+    assert lazy_summary.primary_key_used is True
+    assert lazy_summary.secondary_indexes_used == ["ts_minmax"]
+    assert lazy_summary.selected_granules == 11
+    assert lazy_summary.total_granules == 2875
+
 
 def test_format_rows_for_agent_truncates_by_rows_and_chars() -> None:
     rows = [{"id": i, "message": f"row-{i} " + ("x" * 50)} for i in range(25)]

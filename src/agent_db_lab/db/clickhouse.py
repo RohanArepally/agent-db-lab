@@ -21,6 +21,8 @@ from agent_db_lab.models import ExplainIndexSummary, QueryTelemetry, TableStats
 VARIANT_DATABASES: dict[str, str] = {
     "raw": "bench_raw",
     "indexed": "bench_indexed",
+    "indexed_commented": "bench_indexed",
+    "agent_native": "bench_agent_native",
 }
 
 INTERESTING_PROFILE_EVENTS: tuple[str, ...] = (
@@ -152,7 +154,7 @@ def parse_explain_indexes(raw_explain: str) -> ExplainIndexSummary:
         elif current_type not in {"MinMax", "Partition"} or current_name is not None:
             # Skip/secondary index (Type: Skip / text / bloom_filter / set / minmax)
             label = current_name or current_type
-            if (non_trivial_cond or pruned) and label not in secondary_indexes:
+            if label != "<Combined skip indexes>" and (non_trivial_cond or pruned) and label not in secondary_indexes:
                 secondary_indexes.append(label)
 
         if granules_selected is not None and granules_total is not None:
@@ -163,7 +165,8 @@ def parse_explain_indexes(raw_explain: str) -> ExplainIndexSummary:
     text_idx_direct_re = re.compile(r"ReadFromTextIndex\w*\s*\([^)]*\(([a-zA-Z0-9_]+)\b")
     section_headers = {"PrimaryKey", "Skip", "MinMax", "Partition"}
     for raw_line in raw_explain.splitlines():
-        line = raw_line.strip()
+        # Strip ClickHouse 26.x tree-drawing characters (e.g. `│` under JoinLazyColumnsStep)
+        line = raw_line.lstrip(" \t│├└─").strip()
         direct_match = text_idx_direct_re.search(line)
         if direct_match:
             idx_name = direct_match.group(1)
@@ -250,11 +253,22 @@ def _stringify_cell(value: Any) -> str:
 
 
 @dataclass(frozen=True)
+class LoggedQueryEntry:
+    """One executed statement scraped from ClickHouse ``system.query_log``."""
+
+    query_id: str
+    query: str
+    event_time_microseconds: str
+    telemetry: QueryTelemetry
+
+
+@dataclass(frozen=True)
 class ClickHouseConfig:
     """Connection settings for one ClickHouse HTTP endpoint and variant database."""
 
     url: str = "http://127.0.0.1:8123"
     schema_variant: str = "raw"
+    database_override: str | None = None
     agent_user: str = "agent_ro"
     agent_password: str = ""
     admin_user: str = "default"
@@ -263,7 +277,9 @@ class ClickHouseConfig:
 
     @property
     def database(self) -> str:
-        """ClickHouse database name for the configured schema variant."""
+        """ClickHouse database name for the configured schema variant (or explicit override)."""
+        if self.database_override:
+            return self.database_override
         return VARIANT_DATABASES[self.schema_variant]
 
 
@@ -340,7 +356,7 @@ class ClickHouseAdapter:
             toInt64(sum(data_uncompressed_bytes)) AS total_uncompressed_bytes,
             toInt64(sum(marks)) AS total_granules
         FROM system.parts
-        WHERE database = '{db}' AND active = 1 AND table IN ('logs', 'traces')
+        WHERE database = '{db}' AND active = 1 AND table IN ('logs', 'traces', 'traces_1m', 'logs_1m_templates')
         GROUP BY table
         FORMAT JSONEachRow
         """
@@ -439,17 +455,57 @@ class ClickHouseAdapter:
             error=None,
         )
 
+    def _parse_query_log_row(self, row: dict[str, Any]) -> QueryTelemetry:
+        """Build a ``QueryTelemetry`` object from one ``system.query_log`` JSONEachRow."""
+        raw_events = row.get("ProfileEvents") or {}
+        filtered_events = {key: int(raw_events[key]) for key in INTERESTING_PROFILE_EVENTS if key in raw_events}
+        exception_str = str(row.get("exception") or "").strip() or None
+        return QueryTelemetry(
+            query_duration_ms=float(row.get("query_duration_ms", 0.0)),
+            read_rows=int(row.get("read_rows", 0)),
+            read_bytes=int(row.get("read_bytes", 0)),
+            result_rows=int(row.get("result_rows", 0)),
+            memory_usage_bytes=int(row.get("memory_usage", 0)),
+            exception=exception_str,
+            profile_events=filtered_events,
+            explain=None,
+        )
+
+    def explain_query(self, sql: str) -> ExplainIndexSummary | None:
+        """Run ``EXPLAIN indexes = 1`` via ``admin_user`` for a ``SELECT``/``WITH`` statement."""
+        cleaned_sql = sql.strip().rstrip(";")
+        if not re.match(r"^(SELECT|WITH)\b", cleaned_sql, re.IGNORECASE):
+            return None
+        # Run EXPLAIN via admin_user so log_queries=0 is allowed (readonly=1 blocks URL settings)
+        explain_resp = self._post_sql(
+            f"EXPLAIN indexes = 1 {cleaned_sql}",
+            user=self._config.admin_user,
+            password=self._config.admin_password,
+            database=self._config.database,
+            extra_params={"log_queries": "0"},
+        )
+        if explain_resp.status_code != 200:
+            return None
+        return parse_explain_indexes(explain_resp.text)
+
     def fetch_telemetry(self, query_id: str, sql: str) -> QueryTelemetry:
         """Flush ``system.query_log``, fetch exact execution counters, and run ``EXPLAIN indexes = 1``."""
+        return self.fetch_telemetry_batch([(query_id, sql)]).get(query_id, QueryTelemetry())
+
+    def fetch_telemetry_batch(self, query_specs: list[tuple[str, str]]) -> dict[str, QueryTelemetry]:
+        """Flush ``system.query_log`` once and collect telemetry + ``EXPLAIN`` for a batch of queries."""
+        if not query_specs:
+            return {}
         self._post_sql(
             "SYSTEM FLUSH LOGS",
             user=self._config.admin_user,
             password=self._config.admin_password,
         )
 
-        safe_qid = query_id.replace("'", "''")
+        quoted_ids = ", ".join("'" + qid.replace("'", "''") + "'" for qid, _ in query_specs)
         log_sql = f"""
         SELECT
+            query_id,
             query_duration_ms,
             read_rows,
             read_bytes,
@@ -458,41 +514,71 @@ class ClickHouseAdapter:
             exception,
             ProfileEvents
         FROM system.query_log
-        WHERE query_id = '{safe_qid}'
+        WHERE query_id IN ({quoted_ids})
           AND type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart')
         ORDER BY event_time_microseconds DESC
-        LIMIT 1
         FORMAT JSONEachRow
         """
-        telemetry = QueryTelemetry()
+        by_id: dict[str, QueryTelemetry] = {}
         resp = self._post_sql(log_sql, user=self._config.admin_user, password=self._config.admin_password)
         if resp.status_code == 200 and resp.text.strip():
-            row = json.loads(resp.text.splitlines()[0])
-            raw_events = row.get("ProfileEvents") or {}
-            filtered_events = {key: int(raw_events[key]) for key in INTERESTING_PROFILE_EVENTS if key in raw_events}
-            exception_str = str(row.get("exception") or "").strip() or None
-            telemetry = QueryTelemetry(
-                query_duration_ms=float(row.get("query_duration_ms", 0.0)),
-                read_rows=int(row.get("read_rows", 0)),
-                read_bytes=int(row.get("read_bytes", 0)),
-                result_rows=int(row.get("result_rows", 0)),
-                memory_usage_bytes=int(row.get("memory_usage", 0)),
-                exception=exception_str,
-                profile_events=filtered_events,
-                explain=None,
-            )
+            for line in resp.text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                qid = str(row.get("query_id", ""))
+                if qid and qid not in by_id:
+                    by_id[qid] = self._parse_query_log_row(row)
 
-        cleaned_sql = sql.strip().rstrip(";")
-        if re.match(r"^(SELECT|WITH)\b", cleaned_sql, re.IGNORECASE):
-            # Run EXPLAIN via admin_user so log_queries=0 is allowed (readonly=1 blocks URL settings)
-            explain_resp = self._post_sql(
-                f"EXPLAIN indexes = 1 {cleaned_sql}",
-                user=self._config.admin_user,
-                password=self._config.admin_password,
-                database=self._config.database,
-                extra_params={"log_queries": "0"},
-            )
-            if explain_resp.status_code == 200:
-                telemetry.explain = parse_explain_indexes(explain_resp.text)
+        results: dict[str, QueryTelemetry] = {}
+        for qid, sql in query_specs:
+            tel = by_id.get(qid, QueryTelemetry())
+            tel.explain = self.explain_query(sql)
+            results[qid] = tel
+        return results
 
-        return telemetry
+    def scrape_user_query_log(self, user: str) -> list[LoggedQueryEntry]:
+        """Flush ``system.query_log`` once and return all queries executed by ``user`` in chronological order."""
+        self._post_sql(
+            "SYSTEM FLUSH LOGS",
+            user=self._config.admin_user,
+            password=self._config.admin_password,
+        )
+        safe_user = user.replace("'", "''")
+        log_sql = f"""
+        SELECT
+            query_id,
+            query,
+            toString(event_time_microseconds) AS event_time_microseconds,
+            query_duration_ms,
+            read_rows,
+            read_bytes,
+            result_rows,
+            memory_usage,
+            exception,
+            ProfileEvents
+        FROM system.query_log
+        WHERE user = '{safe_user}'
+          AND is_initial_query = 1
+          AND type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart')
+        ORDER BY event_time_microseconds ASC
+        FORMAT JSONEachRow
+        """
+        resp = self._post_sql(log_sql, user=self._config.admin_user, password=self._config.admin_password)
+        if resp.status_code != 200 or not resp.text.strip():
+            return []
+
+        entries: list[LoggedQueryEntry] = []
+        for line in resp.text.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            entries.append(
+                LoggedQueryEntry(
+                    query_id=str(row.get("query_id", "")),
+                    query=str(row.get("query", "")),
+                    event_time_microseconds=str(row.get("event_time_microseconds", "")),
+                    telemetry=self._parse_query_log_row(row),
+                )
+            )
+        return entries
